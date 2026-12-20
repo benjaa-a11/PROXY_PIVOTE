@@ -1,0 +1,24 @@
+name = "pivote-vix-proxy"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+workers_dev = true
+
+# Set this to your real domain route in Cloudflare dashboard or here.
+# routes = [
+#   { pattern = "midominio.com/*", zone_name = "midominio.com" }
+# ]
+
+[vars]
+# Comma-separated list of allowed origins for CORS. Use "*" to allow all.
+CORS_ORIGINS = "*"
+# Optional: protect endpoints with a shared key (pass as ?key=... or x-proxy-key header)
+# PROXY_KEY = "change-me"
+# Cache TTLs (seconds)
+MANIFEST_TTL = "60"
+SEGMENT_TTL = "3600"
+META_TTL = "300"
+# Upstream timeout (ms)
+UPSTREAM_TIMEOUT_MS = "15000"
+
+[observability]
+enabled = true

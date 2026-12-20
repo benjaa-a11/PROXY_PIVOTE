@@ -1,0 +1,15 @@
+{
+  "name": "pivote-vix-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Professional Vix stream proxy/extractor for Cloudflare Workers",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "node --check src/index.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
