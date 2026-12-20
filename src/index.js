@@ -31,7 +31,11 @@ function isAllowedUpstream(urlStr) {
     const u = new URL(urlStr);
     if (u.protocol !== "https:" && u.protocol !== "http:") return false;
     const host = u.hostname.toLowerCase();
-    return ALLOWED_UPSTREAM_HOSTS.some((allowed) => host === allowed || host.endsWith("." + allowed) || host.endsWith(".mp.lura.live") || host.endsWith(".vix.com") || host.endsWith(".lura.live"));
+    // Allow known Vix/Lura CDN hosts (including dynamic dcs*-vod-* subdomains).
+    if (host === "vix.com" || host.endsWith(".vix.com")) return true;
+    if (host === "lura.live" || host.endsWith(".lura.live")) return true;
+    if (host.endsWith(".mp.lura.live")) return true;
+    return ALLOWED_UPSTREAM_HOSTS.some((allowed) => host === allowed || host.endsWith("." + allowed));
   } catch {
     return false;
   }
@@ -103,25 +107,35 @@ async function handleExtract(request, env, url) {
 }
 
 async function handleProxyVideoM3u8(request, env, url, videoId) {
-  // Resolve upstream master m3u8 for this video
   const cacheId = `resolve:${videoId}`;
-  let resolved = await cacheGet("meta", cacheId);
+  const fresh = url.searchParams.get("fresh") === "1";
+  let resolved = !fresh ? await cacheGet("meta", cacheId) : null;
 
   if (!resolved || typeof resolved !== "object" || !resolved?.stream?.hls) {
     resolved = await resolveStream(videoId, env);
-    await cachePut("meta", cacheId, resolved, Math.min(ttlFor("meta", env), 120));
+    // Keep short: upstream URLs/tokens expire.
+    await cachePut("meta", cacheId, resolved, Math.min(ttlFor("meta", env), 90));
   }
 
   const upstreamUrl = resolved.stream?.hls;
   if (!upstreamUrl) return withCors(json({ ok: false, error: "No HLS stream available for this video" }, 404), request, env);
 
-  return proxyM3u8(request, env, upstreamUrl);
+  const res = await proxyM3u8(request, env, upstreamUrl);
+
+  // If cached token/URL expired, retry once with a fresh resolve.
+  if ((res.status === 403 || res.status === 401) && !fresh) {
+    const retryResolved = await resolveStream(videoId, env);
+    await cachePut("meta", cacheId, retryResolved, Math.min(ttlFor("meta", env), 90));
+    const retryUrl = retryResolved?.stream?.hls;
+    if (retryUrl) return proxyM3u8(request, env, retryUrl);
+  }
+  return res;
 }
 
 async function handleProxyVideoJson(request, env, url, videoId) {
-  // Alias to extract result for a clean URL
   const cacheId = `extract:${videoId}`;
-  const cached = await cacheGet("meta", cacheId);
+  const fresh = url.searchParams.get("fresh") === "1";
+  const cached = !fresh ? await cacheGet("meta", cacheId) : null;
   if (cached && typeof cached === "object") {
     return withCors(json({ ...cached, cached: true }, 200), request, env);
   }
@@ -135,13 +149,13 @@ async function handleProxyVideoJson(request, env, url, videoId) {
       info: `${origin}/proxy/video-${data.videoId}.json`,
     },
   };
-  await cachePut("meta", cacheId, payload, Math.min(ttlFor("meta", env), 120));
+  await cachePut("meta", cacheId, payload, Math.min(ttlFor("meta", env), 90));
   return withCors(json(payload, 200), request, env);
 }
 
 async function proxyM3u8(request, env, upstreamUrl) {
   if (!isAllowedUpstream(upstreamUrl)) {
-    return withCors(json({ ok: false, error: "Upstream host not allowed" }, 403), request, env);
+    return withCors(json({ ok: false, error: "Upstream host not allowed", host: (() => { try { return new URL(upstreamUrl).hostname; } catch { return null; } })() }, 403), request, env);
   }
 
   const upstream = await fetchUpstream(upstreamUrl, {
@@ -158,7 +172,6 @@ async function proxyM3u8(request, env, upstreamUrl) {
   }
 
   const original = await upstream.text();
-  // If it doesn't look like m3u8, pass through
   if (!original.trimStart().startsWith("#EXTM3U")) {
     return withCors(new Response(original, {
       status: 200,
@@ -168,14 +181,12 @@ async function proxyM3u8(request, env, upstreamUrl) {
 
   const origin = getProxyOrigin(request, new URL(request.url));
   const rewritten = rewriteManifest(original, upstreamUrl, origin);
-
   const ttl = ttlFor("manifest", env);
   return withCors(new Response(rewritten, {
     status: 200,
     headers: {
       "content-type": "application/vnd.apple.mpegurl; charset=utf-8",
       "cache-control": `public, max-age=${ttl}, s-maxage=${ttl}`,
-      "access-control-allow-origin": "*", // players may need this directly; withCors will normalize
       "x-proxy-upstream": "lura-vix",
     },
   }), request, env);

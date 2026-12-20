@@ -15,34 +15,23 @@ export class VixError extends Error {
 export function extractVideoId(input) {
   if (!input) return null;
   const s = String(input).trim();
-
-  // Raw numeric id
   if (/^\d{4,}$/.test(s)) return s;
-
-  // video-4732133 or video-4732133.m3u8
   const m1 = s.match(/video-(\d{4,})/i);
   if (m1) return m1[1];
-
-  // /videos/4732133 or /video/4732133
   const m2 = s.match(/\/videos?\/(\d{4,})/i);
   if (m2) return m2[1];
-
-  // last resort: any long number
   const m3 = s.match(/(\d{5,})/);
   if (m3) return m3[1];
-
   return null;
 }
 
 export function normalizeVixPageUrl(input) {
   const id = extractVideoId(input);
   if (!id) return null;
-  // Canonical page URL (locale doesn't matter for scraping; use es-es as stable default)
-  return `https://vix.com/es-es/video/video-${id}`;
+  return `https://www.vix.com/es-es/video/video-${id}`;
 }
 
 function parseVideoTokenFromHtml(html) {
-  // Handles both escaped (\") and unescaped quote styles in Next.js payloads
   const patterns = [
     /"videoToken"\s*:\s*"([^"]+)"/,
     /\\"videoToken\\"\s*:\s*\\"([^\\"]+)\\"/,
@@ -103,21 +92,55 @@ export function decodeJwtPayload(token) {
   }
 }
 
-export async function fetchVixPage(videoId, env) {
-  const pageUrl = `https://vix.com/es-es/video/video-${videoId}`;
+function buildPageCandidates(videoId) {
+  // Multiple URL shapes + hosts to avoid 530/WAF/origin quirks on Cloudflare Workers.
+  return [
+    `https://www.vix.com/es-es/video/video-${videoId}`,
+    `https://vix.com/es-es/video/video-${videoId}`,
+    `https://www.vix.com/es/video/video-${videoId}`,
+    `https://vix.com/video/video-${videoId}`,
+    `https://www.vix.com/amp/video/video-${videoId}`,
+  ];
+}
+
+async function fetchHtmlCandidate(pageUrl, env) {
   const res = await fetchUpstream(pageUrl, {
     headers: {
       accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       "accept-language": "es-ES,es;q=0.9,en;q=0.8",
-      referer: VIX_REFERER,
+      "cache-control": "no-cache",
+      pragma: "no-cache",
     },
   }, env);
+  return res;
+}
 
-  if (!res.ok) {
-    throw new VixError(`Could not fetch Vix page (${res.status})`, res.status === 404 ? 404 : 502, { pageUrl, status: res.status });
+export async function fetchVixPage(videoId, env) {
+  const attempts = [];
+  for (const pageUrl of buildPageCandidates(videoId)) {
+    try {
+      const res = await fetchHtmlCandidate(pageUrl, env);
+      if (!res.ok) {
+        attempts.push({ url: pageUrl, status: res.status });
+        continue;
+      }
+      const html = await res.text();
+      // Quick sanity check: page should contain the video id/token marker
+      if (html && (html.includes("videoToken") || html.includes(`video-${videoId}`) || html.includes('"mcpId"'))) {
+        return { html, pageUrl, attempts };
+      }
+      attempts.push({ url: pageUrl, status: res.status, reason: "missing-token-marker" });
+    } catch (err) {
+      attempts.push({ url: pageUrl, error: err?.message || String(err) });
+    }
   }
-  const html = await res.text();
-  return { html, pageUrl };
+
+  const last = attempts[attempts.length - 1] || {};
+  const status = last.status && last.status >= 400 ? last.status : 502;
+  throw new VixError(`Could not fetch Vix page (tried ${attempts.length} URLs)`, status === 404 ? 404 : 502, {
+    videoId,
+    attempts,
+  });
 }
 
 export async function getVideoToken(videoId, env) {
@@ -158,64 +181,98 @@ function normalizeMediaItem(item) {
   };
 }
 
-export async function resolveStream(videoId, env) {
-  const meta = await getVideoToken(videoId, env);
-
-  const body = new URLSearchParams({ token: meta.token });
-  const res = await fetchUpstream(`${NXS_BASE}${encodeURIComponent(meta.videoId)}`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      accept: "application/json, text/plain, */*",
-      origin: "https://vix.com",
-      referer: "https://vix.com/",
-    },
-    body: body.toString(),
-  }, env);
-
-  const rawText = await res.text();
-  let data;
-  try {
-    data = JSON.parse(rawText);
-  } catch {
-    throw new VixError("NXS returned non-JSON response", 502, { status: res.status, body: rawText.slice(0, 500) });
+function extractNxsStreamFromHtml(html) {
+  // Fallback: some page variants expose the master URL directly in embedded JSON.
+  const patterns = [
+    /https?:\/\/[^"'\\\s]+master\.m3u8\?[^"'\\\s]+/,
+    /https?:\/\/[^"'\\\s]+\/vod\/p\/master\.m3u8\?[^"'\\\s]+/,
+  ];
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (m && m[0]) return m[0].replace(/\\u0026/g, "&").replace(/\\\//g, "/");
   }
+  return null;
+}
 
-  if (!res.ok) {
-    throw new VixError(`NXS request failed (${res.status})`, 502, { status: res.status, body: data });
-  }
-
-  const mediaRaw = Array.isArray(data?.content?.media) ? data.content.media : [];
-  const media = mediaRaw.map(normalizeMediaItem).filter(Boolean);
-
-  const hls = media.find((m) => m.protocol === "hls") || media.find((m) => m.url.includes(".m3u8"));
-  const dash = media.find((m) => m.protocol === "dash") || media.find((m) => m.url.includes(".mpd"));
-
-  if (!hls && !dash) {
-    throw new VixError("No playable stream found in NXS response", 502, { videoId: meta.videoId });
-  }
-
+function parseStreamInfoFromHtml(html) {
   return {
-    ok: true,
-    provider: "vix",
-    videoId: meta.videoId,
-    pageUrl: meta.pageUrl,
-    title: pickFirst(data?.content?.title, meta.title),
-    description: pickFirst(data?.content?.description, meta.description),
-    thumbnail: meta.thumbnail,
-    language: data?.content?.language || null,
-    token: {
-      exp: meta.tokenPayload?.exp || null,
-      iat: meta.tokenPayload?.iat || null,
-    },
-    stream: {
-      hls: hls?.url || null,
-      dash: dash?.url || null,
-      all: media,
-    },
-    raw: {
-      name: data?.name || null,
-      type: data?.content?.type || null,
-    },
+    title: parseTitleFromHtml(html),
+    thumbnail: parseThumbnailFromHtml(html),
+    description: parseDescriptionFromHtml(html),
   };
+}
+
+export async function resolveStream(videoId, env) {
+  // Primary path: scrape token -> NXS (most reliable, gives both HLS and DASH)
+  try {
+    const meta = await getVideoToken(videoId, env);
+    const body = new URLSearchParams({ token: meta.token });
+    const res = await fetchUpstream(`${NXS_BASE}${encodeURIComponent(meta.videoId)}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json, text/plain, */*",
+        origin: "https://vix.com",
+        referer: "https://vix.com/",
+      },
+      body: body.toString(),
+    }, env);
+
+    const rawText = await res.text();
+    let data;
+    try { data = JSON.parse(rawText); } catch {
+      throw new VixError("NXS returned non-JSON response", 502, { status: res.status, body: rawText.slice(0, 500) });
+    }
+    if (!res.ok) {
+      throw new VixError(`NXS request failed (${res.status})`, 502, { status: res.status, body: data });
+    }
+
+    const mediaRaw = Array.isArray(data?.content?.media) ? data.content.media : [];
+    const media = mediaRaw.map(normalizeMediaItem).filter(Boolean);
+    const hls = media.find((m) => m.protocol === "hls") || media.find((m) => m.url.includes(".m3u8"));
+    const dash = media.find((m) => m.protocol === "dash") || media.find((m) => m.url.includes(".mpd"));
+    if (!hls && !dash) throw new VixError("No playable stream found in NXS response", 502, { videoId: meta.videoId });
+
+    return {
+      ok: true,
+      provider: "vix",
+      videoId: meta.videoId,
+      pageUrl: meta.pageUrl,
+      title: pickFirst(data?.content?.title, meta.title),
+      description: pickFirst(data?.content?.description, meta.description),
+      thumbnail: meta.thumbnail,
+      language: data?.content?.language || null,
+      token: { exp: meta.tokenPayload?.exp || null, iat: meta.tokenPayload?.iat || null },
+      stream: { hls: hls?.url || null, dash: dash?.url || null, all: media },
+      raw: { name: data?.name || null, type: data?.content?.type || null },
+    };
+  } catch (err) {
+    // Fallback path: scan page HTML for an embedded master.m3u8 URL.
+    // This keeps the service working even if token extraction format changes.
+    const { html, pageUrl, attempts } = await fetchVixPage(videoId, env).catch((e) => {
+      // If we already failed fetching page above, surface original error with context
+      if (err instanceof VixError) throw new VixError(err.message, err.status, { ...err.details, fallbackPageError: e?.details || e?.message });
+      throw e;
+    });
+    const hls = extractNxsStreamFromHtml(html);
+    if (!hls) {
+      if (err instanceof VixError) throw err;
+      throw new VixError("Could not resolve Vix stream", 502, { videoId, pageUrl, attempts });
+    }
+    const info = parseStreamInfoFromHtml(html);
+    return {
+      ok: true,
+      provider: "vix",
+      videoId: String(videoId),
+      pageUrl,
+      title: info.title,
+      description: info.description,
+      thumbnail: info.thumbnail,
+      language: null,
+      token: { exp: null, iat: null },
+      stream: { hls, dash: null, all: [{ url: hls, type: "application/x-mpegURL", protocol: "hls", bitrate: null, drm: null }] },
+      raw: { name: null, type: "fallback-html" },
+      note: "Resolved via HTML fallback",
+    };
+  }
 }

@@ -72,7 +72,12 @@ export async function fetchUpstream(url, options = {}, env) {
   if (!headers.has("user-agent")) headers.set("user-agent", DEFAULT_UA);
   if (!headers.has("accept")) headers.set("accept", "*/*");
   try {
-    return await fetch(url, { ...options, headers, signal: controller.signal, redirect: "follow" });
+    return await fetch(url, {
+      redirect: "follow",
+      ...options,
+      headers,
+      signal: controller.signal,
+    });
   } finally {
     clearTimeout(timer);
   }
