@@ -93,8 +93,7 @@ export function decodeJwtPayload(token) {
 }
 
 function buildPageCandidates(videoId) {
-  // Direct Vix URLs. On Cloudflare Workers these may return 530 (CF-to-CF origin issue),
-  // so we keep them first but bail out quickly to mirrors on 530.
+  // Direct Vix URLs first. On Cloudflare Workers this may return 530 (CF-to-CF/origin issue).
   return [
     `https://www.vix.com/es-es/video/video-${videoId}`,
     `https://vix.com/es-es/video/video-${videoId}`,
@@ -102,30 +101,38 @@ function buildPageCandidates(videoId) {
 }
 
 function buildMirrorCandidates(videoId) {
-  // Mirrors for environments where vix.com is unreachable from Workers (530).
-  // Google Translate renders the full page HTML including the embedded videoToken.
-  const target = `https://vix.com/es-es/video/video-${videoId}`;
+  // Mirrors/proxies for environments where vix.com blocks Cloudflare Workers (530).
+  // Ordered by reliability for server-side fetches.
+  const target = `https://www.vix.com/es-es/video/video-${videoId}`;
   const enc = encodeURIComponent(target);
   return [
+    // r.jina.ai returns full page HTML (use http scheme in the path for best compatibility)
+    `https://r.jina.ai/http://www.vix.com/es-es/video/video-${videoId}`,
+    `https://r.jina.ai/http://vix.com/es-es/video/video-${videoId}`,
+    // Google web cache (may be stale but contains token payload structure when fresh)
+    `https://webcache.googleusercontent.com/search?q=cache:${enc}`,
+    // translate mirror (can work, but may rate-limit; keep as later fallback)
     `https://translate.google.com/translate?sl=es&tl=en&hl=en&u=${enc}&client=webapp`,
-    `https://translate.googleusercontent.com/translate_p?sl=es&tl=en&hl=en&u=${enc}&client=webapp`,
   ];
 }
 
 async function fetchHtmlCandidate(pageUrl, env) {
-  return fetchUpstream(pageUrl, {
-    headers: {
-      accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "accept-language": "es-ES,es;q=0.9,en;q=0.8",
-      "cache-control": "no-cache",
-      pragma: "no-cache",
-    },
-  }, env);
+  const headers = {
+    accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "accept-language": "es-ES,es;q=0.9,en;q=0.8",
+    "cache-control": "no-cache",
+    pragma: "no-cache",
+  };
+  // r.jina.ai: ask for raw HTML so we can parse embedded JSON/token
+  if (pageUrl.includes("r.jina.ai/")) {
+    headers["x-return-format"] = "html";
+  }
+  return fetchUpstream(pageUrl, { headers }, env);
 }
 
 function htmlHasVideoPayload(html, videoId) {
   if (!html) return false;
-  return html.includes("videoToken") || html.includes(`video-${videoId}`) || html.includes('"mcpId"');
+  return html.includes("videoToken") || (html.includes(`video-${videoId}`) && html.includes("mcpId"));
 }
 
 export async function fetchVixPage(videoId, env) {
@@ -148,14 +155,14 @@ export async function fetchVixPage(videoId, env) {
         continue;
       }
       const html = await res.text();
-      if (htmlHasVideoPayload(html, videoId)) return { html, pageUrl, attempts };
+      if (htmlHasVideoPayload(html, videoId)) return { html, pageUrl, attempts, source: "direct" };
       attempts.push({ url: pageUrl, status: res.status, reason: "missing-token-marker" });
     } catch (err) {
       attempts.push({ url: pageUrl, error: err?.message || String(err) });
     }
   }
 
-  // Mirror fallback (works when vix.com blocks CF Workers).
+  // Mirror fallbacks (for CF Workers where vix.com blocks with 530).
   for (const pageUrl of mirrors) {
     try {
       const res = await fetchHtmlCandidate(pageUrl, env);
@@ -164,7 +171,7 @@ export async function fetchVixPage(videoId, env) {
         continue;
       }
       const html = await res.text();
-      if (htmlHasVideoPayload(html, videoId)) return { html, pageUrl, attempts, via: "mirror" };
+      if (htmlHasVideoPayload(html, videoId)) return { html, pageUrl, attempts, source: "mirror" };
       attempts.push({ url: pageUrl, status: res.status, reason: "missing-token-marker", source: "mirror" });
     } catch (err) {
       attempts.push({ url: pageUrl, error: err?.message || String(err), source: "mirror" });

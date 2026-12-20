@@ -1,13 +1,12 @@
 import { resolveStream, extractVideoId, VixError } from "./extractors/vix.js";
 import { rewriteManifest, isM3u8ContentType } from "./utils/m3u8.js";
+import { rewriteMpd, isMpdContentType } from "./utils/mpd.js";
 import {
   json,
-  text,
   withCors,
   corsHeaders,
   fetchUpstream,
   assertProxyKey,
-  getEnvInt,
   safeDecode,
 } from "./utils/http.js";
 import { cacheGet, cachePut, ttlFor } from "./utils/cache.js";
@@ -60,20 +59,21 @@ async function handleOptions(request, env) {
   return new Response(null, { status: 204, headers: corsHeaders(request, env) });
 }
 
-async function handleHealth(request, env, url) {
+async function handleHealth(request, env) {
   return withCors(json({
     ok: true,
     service: "pivote-vix-proxy",
-    version: "1.0.0",
+    version: "1.1.0",
     time: new Date().toISOString(),
     endpoints: {
       extract: "/extract?url=https://vix.com/es-es/video/video-4732133",
-      stream: "/proxy/video-4732133.m3u8",
-      streamByUrl: "/proxy/stream?url=https://vix.com/es-es/video/video-4732133",
+      hls: "/proxy/video-4732133.m3u8",
+      mpd: "/proxy/video-4732133.mpd",
+      streamByUrl: "/proxy/stream?url=https://vix.com/es-es/video/video-4732133&format=m3u8|mpd|json",
       info: "/proxy/video-4732133.json",
       health: "/health",
     },
-    usage: "Use /proxy/video-{id}.m3u8 as the playable HLS URL on your domain.",
+    usage: "Use /proxy/video-{id}.m3u8 (HLS) or /proxy/video-{id}.mpd (DASH) on your domain.",
   }), request, env);
 }
 
@@ -84,72 +84,72 @@ async function handleExtract(request, env, url) {
   const videoId = extractVideoId(input);
   if (!videoId) return badRequest(request, env, "Could not extract a valid Vix video ID from input");
 
-  const cacheId = `extract:${videoId}`;
-  const cached = await cacheGet("meta", cacheId);
-  if (cached && typeof cached === "object") {
-    return withCors(json({ ...cached, cached: true }, 200), request, env);
-  }
-
-  const data = await resolveStream(videoId, env);
+  const fresh = url.searchParams.get("fresh") === "1";
+  const data = await getResolved(videoId, env, fresh);
   const origin = getProxyOrigin(request, url);
   const payload = {
     ...data,
     proxy: {
-      hls: data.stream.hls ? `${origin}/proxy/video-${data.videoId}.m3u8` : null,
-      dash: data.stream.dash ? `${origin}/proxy/dash/video-${data.videoId}.mpd` : null,
+      hls: data.stream?.hls ? `${origin}/proxy/video-${data.videoId}.m3u8` : null,
+      dash: data.stream?.dash ? `${origin}/proxy/video-${data.videoId}.mpd` : null,
       info: `${origin}/proxy/video-${data.videoId}.json`,
     },
   };
-
-  // Cache metadata briefly (token-bearing upstream URLs expire; keep TTL short)
-  await cachePut("meta", cacheId, payload, Math.min(ttlFor("meta", env), 120));
   return withCors(json(payload, 200), request, env);
 }
 
-async function handleProxyVideoM3u8(request, env, url, videoId) {
+async function getResolved(videoId, env, forceFresh = false) {
   const cacheId = `resolve:${videoId}`;
-  const fresh = url.searchParams.get("fresh") === "1";
-  let resolved = !fresh ? await cacheGet("meta", cacheId) : null;
-
-  if (!resolved || typeof resolved !== "object" || !resolved?.stream?.hls) {
+  let resolved = !forceFresh ? await cacheGet("meta", cacheId) : null;
+  if (!resolved || typeof resolved !== "object" || (!resolved?.stream?.hls && !resolved?.stream?.dash)) {
     resolved = await resolveStream(videoId, env);
-    // Keep short: upstream URLs/tokens expire.
     await cachePut("meta", cacheId, resolved, Math.min(ttlFor("meta", env), 90));
   }
+  return resolved;
+}
 
-  const upstreamUrl = resolved.stream?.hls;
-  if (!upstreamUrl) return withCors(json({ ok: false, error: "No HLS stream available for this video" }, 404), request, env);
+async function handleProxyVideoM3u8(request, env, url, videoId) {
+  const fresh = url.searchParams.get("fresh") === "1";
+  const resolved = await getResolved(videoId, env, fresh);
+  const upstreamUrl = resolved?.stream?.hls;
+  if (!upstreamUrl) return withCors(json({ ok: false, error: "No HLS stream available for this video", videoId }, 404), request, env);
 
   const res = await proxyM3u8(request, env, upstreamUrl);
-
-  // If cached token/URL expired, retry once with a fresh resolve.
   if ((res.status === 403 || res.status === 401) && !fresh) {
-    const retryResolved = await resolveStream(videoId, env);
-    await cachePut("meta", cacheId, retryResolved, Math.min(ttlFor("meta", env), 90));
+    const retryResolved = await getResolved(videoId, env, true);
     const retryUrl = retryResolved?.stream?.hls;
     if (retryUrl) return proxyM3u8(request, env, retryUrl);
   }
   return res;
 }
 
-async function handleProxyVideoJson(request, env, url, videoId) {
-  const cacheId = `extract:${videoId}`;
+async function handleProxyVideoMpd(request, env, url, videoId) {
   const fresh = url.searchParams.get("fresh") === "1";
-  const cached = !fresh ? await cacheGet("meta", cacheId) : null;
-  if (cached && typeof cached === "object") {
-    return withCors(json({ ...cached, cached: true }, 200), request, env);
+  const resolved = await getResolved(videoId, env, fresh);
+  const upstreamUrl = resolved?.stream?.dash;
+  if (!upstreamUrl) return withCors(json({ ok: false, error: "No DASH/MPD stream available for this video", videoId }, 404), request, env);
+
+  const res = await proxyMpd(request, env, upstreamUrl);
+  if ((res.status === 403 || res.status === 401) && !fresh) {
+    const retryResolved = await getResolved(videoId, env, true);
+    const retryUrl = retryResolved?.stream?.dash;
+    if (retryUrl) return proxyMpd(request, env, retryUrl);
   }
-  const data = await resolveStream(videoId, env);
+  return res;
+}
+
+async function handleProxyVideoJson(request, env, url, videoId) {
+  const fresh = url.searchParams.get("fresh") === "1";
+  const data = await getResolved(videoId, env, fresh);
   const origin = getProxyOrigin(request, url);
   const payload = {
     ...data,
     proxy: {
-      hls: data.stream.hls ? `${origin}/proxy/video-${data.videoId}.m3u8` : null,
-      dash: data.stream.dash ? `${origin}/proxy/dash/video-${data.videoId}.mpd` : null,
+      hls: data.stream?.hls ? `${origin}/proxy/video-${data.videoId}.m3u8` : null,
+      dash: data.stream?.dash ? `${origin}/proxy/video-${data.videoId}.mpd` : null,
       info: `${origin}/proxy/video-${data.videoId}.json`,
     },
   };
-  await cachePut("meta", cacheId, payload, Math.min(ttlFor("meta", env), 90));
   return withCors(json(payload, 200), request, env);
 }
 
@@ -173,10 +173,7 @@ async function proxyM3u8(request, env, upstreamUrl) {
 
   const original = await upstream.text();
   if (!original.trimStart().startsWith("#EXTM3U")) {
-    return withCors(new Response(original, {
-      status: 200,
-      headers: { "content-type": upstream.headers.get("content-type") || "text/plain; charset=utf-8" },
-    }), request, env);
+    return withCors(new Response(original, { status: 200, headers: { "content-type": upstream.headers.get("content-type") || "text/plain; charset=utf-8" } }), request, env);
   }
 
   const origin = getProxyOrigin(request, new URL(request.url));
@@ -192,11 +189,52 @@ async function proxyM3u8(request, env, upstreamUrl) {
   }), request, env);
 }
 
+async function proxyMpd(request, env, upstreamUrl) {
+  if (!isAllowedUpstream(upstreamUrl)) {
+    return withCors(json({ ok: false, error: "Upstream host not allowed", host: (() => { try { return new URL(upstreamUrl).hostname; } catch { return null; } })() }, 403), request, env);
+  }
+
+  const upstream = await fetchUpstream(upstreamUrl, {
+    headers: {
+      accept: "application/dash+xml,application/xml,text/xml,*/*",
+      referer: "https://vix.com/",
+      origin: "https://vix.com",
+    },
+  }, env);
+
+  if (!upstream.ok) {
+    const body = await upstream.text().catch(() => "");
+    return withCors(json({ ok: false, error: "Failed to fetch upstream MPD", status: upstream.status, detail: body.slice(0, 300) }, 502), request, env);
+  }
+
+  const original = await upstream.text();
+  if (!original.includes("<MPD")) {
+    return withCors(new Response(original, { status: 200, headers: { "content-type": upstream.headers.get("content-type") || "application/xml; charset=utf-8" } }), request, env);
+  }
+
+  const origin = getProxyOrigin(request, new URL(request.url));
+  const rewritten = rewriteMpd(original, upstreamUrl, origin);
+  const ttl = ttlFor("manifest", env);
+  return withCors(new Response(rewritten, {
+    status: 200,
+    headers: {
+      "content-type": "application/dash+xml; charset=utf-8",
+      "cache-control": `public, max-age=${ttl}, s-maxage=${ttl}`,
+      "x-proxy-upstream": "lura-vix",
+    },
+  }), request, env);
+}
+
 async function handleProxyM3u8(request, env, url) {
   const target = url.searchParams.get("url");
   if (!target) return badRequest(request, env, "Missing 'url' query parameter");
-  const decoded = safeDecode(target);
-  return proxyM3u8(request, env, decoded);
+  return proxyM3u8(request, env, safeDecode(target));
+}
+
+async function handleProxyMpd(request, env, url) {
+  const target = url.searchParams.get("url");
+  if (!target) return badRequest(request, env, "Missing 'url' query parameter");
+  return proxyMpd(request, env, safeDecode(target));
 }
 
 async function handleProxySeg(request, env, url) {
@@ -268,7 +306,7 @@ async function handleProxySeg(request, env, url) {
 }
 
 async function handleProxyStreamByUrl(request, env, url) {
-  // /proxy/stream?url=<vix page url> -> redirect/serve m3u8
+  // /proxy/stream?url=<vix page url>&format=m3u8|mpd|json
   const input = url.searchParams.get("url");
   if (!input) return badRequest(request, env, "Missing 'url' query parameter");
   const videoId = extractVideoId(input);
@@ -276,17 +314,18 @@ async function handleProxyStreamByUrl(request, env, url) {
 
   const format = (url.searchParams.get("format") || "m3u8").toLowerCase();
   if (format === "json") return handleProxyVideoJson(request, env, url, videoId);
+  if (format === "mpd" || format === "dash") return handleProxyVideoMpd(request, env, url, videoId);
   return handleProxyVideoM3u8(request, env, url, videoId);
 }
 
 function matchVideoPath(pathname) {
-  // /proxy/video-4732133.m3u8  |  /proxy/video-4732133.json  |  /proxy/video/4732133.m3u8
-  let m = pathname.match(/^\/proxy\/video-(\d{4,})\.(m3u8|json)$/i);
+  // /proxy/video-4732133.m3u8|mpd|json  |  /proxy/video/4732133.m3u8|mpd|json
+  let m = pathname.match(/^\/proxy\/video-(\d{4,})\.(m3u8|mpd|json)$/i);
   if (m) return { id: m[1], ext: m[2].toLowerCase() };
-  m = pathname.match(/^\/proxy\/video\/(\d{4,})\.(m3u8|json)$/i);
+  m = pathname.match(/^\/proxy\/video\/(\d{4,})\.(m3u8|mpd|json)$/i);
   if (m) return { id: m[1], ext: m[2].toLowerCase() };
-  // also allow /video-4732133.m3u8 at root for convenience
-  m = pathname.match(/^\/video-(\d{4,})\.(m3u8|json)$/i);
+  // root aliases
+  m = pathname.match(/^\/video-(\d{4,})\.(m3u8|mpd|json)$/i);
   if (m) return { id: m[1], ext: m[2].toLowerCase() };
   return null;
 }
@@ -317,10 +356,11 @@ export default {
         return await handleExtract(request, env, url);
       }
 
-      // Pretty URL: /proxy/video-4732133.m3u8 or .json
+      // Pretty URL: /proxy/video-4732133.m3u8|mpd|json
       const videoMatch = matchVideoPath(pathname);
       if (videoMatch) {
         if (videoMatch.ext === "json") return await handleProxyVideoJson(request, env, url, videoMatch.id);
+        if (videoMatch.ext === "mpd") return await handleProxyVideoMpd(request, env, url, videoMatch.id);
         return await handleProxyVideoM3u8(request, env, url, videoMatch.id);
       }
 
@@ -329,15 +369,12 @@ export default {
         return await handleProxyStreamByUrl(request, env, url);
       }
 
-      // Internal/generic m3u8 proxy
-      if (pathname === "/proxy/m3u8") {
-        return await handleProxyM3u8(request, env, url);
-      }
+      // Internal manifest proxies
+      if (pathname === "/proxy/m3u8") return await handleProxyM3u8(request, env, url);
+      if (pathname === "/proxy/mpd") return await handleProxyMpd(request, env, url);
 
       // Internal segment/key proxy
-      if (pathname === "/proxy/seg") {
-        return await handleProxySeg(request, env, url);
-      }
+      if (pathname === "/proxy/seg") return await handleProxySeg(request, env, url);
 
       // Convenience: /proxy?url=...
       if (pathname === "/proxy") {
