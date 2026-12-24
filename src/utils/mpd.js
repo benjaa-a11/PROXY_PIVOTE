@@ -22,21 +22,9 @@ function escapeXmlAttr(value) {
     .replace(/>/g, "&gt;");
 }
 
-function proxify(absUrl, proxyOrigin) {
-  const lower = absUrl.toLowerCase();
-  const path = lower.includes(".mpd") ? "/proxy/mpd" : "/proxy/seg";
-  return `${proxyOrigin}${path}?url=${encodeURIComponent(absUrl)}`;
-}
-
-/**
- * Rewrites DASH MPD so it can be served from our domain.
- *
- * Important: Vix MPDs use absolute <BaseURL> + relative SegmentTemplate (with $vars$).
- * Rewriting BaseURL to a proxy endpoint would break template resolution in players.
- * So we keep absolute BaseURLs/templates as-is (segments go direct to signed CDN URLs),
- * and only proxy absolute URL attributes that are not template-resolved via BaseURL.
- * This keeps DASH working and lightweight.
- */
+// proxyOrigin is accepted for interface consistency but intentionally unused:
+// DASH BaseURLs + SegmentTemplates must resolve against the CDN origin.
+// Segments go direct to the signed CDN URLs; we only ensure relative URLs are absolute.
 export function rewriteMpd(mpdText, sourceUrl, _proxyOrigin) {
   let out = String(mpdText);
 

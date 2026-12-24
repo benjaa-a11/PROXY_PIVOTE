@@ -63,7 +63,7 @@ async function handleHealth(request, env) {
   return withCors(json({
     ok: true,
     service: "pivote-vix-proxy",
-    version: "1.1.0",
+    version: "1.2.0",
     time: new Date().toISOString(),
     endpoints: {
       extract: "/extract?url=https://vix.com/es-es/video/video-4732133",
@@ -103,7 +103,7 @@ async function getResolved(videoId, env, forceFresh = false) {
   let resolved = !forceFresh ? await cacheGet("meta", cacheId) : null;
   if (!resolved || typeof resolved !== "object" || (!resolved?.stream?.hls && !resolved?.stream?.dash)) {
     resolved = await resolveStream(videoId, env);
-    await cachePut("meta", cacheId, resolved, Math.min(ttlFor("meta", env), 90));
+    await cachePut("meta", cacheId, resolved, ttlFor("meta", env));
   }
   return resolved;
 }
@@ -118,7 +118,7 @@ async function handleProxyVideoM3u8(request, env, url, videoId) {
   if ((res.status === 403 || res.status === 401) && !fresh) {
     const retryResolved = await getResolved(videoId, env, true);
     const retryUrl = retryResolved?.stream?.hls;
-    if (retryUrl) return proxyM3u8(request, env, retryUrl);
+    if (retryUrl && retryUrl !== upstreamUrl) return proxyM3u8(request, env, retryUrl);
   }
   return res;
 }
@@ -133,7 +133,7 @@ async function handleProxyVideoMpd(request, env, url, videoId) {
   if ((res.status === 403 || res.status === 401) && !fresh) {
     const retryResolved = await getResolved(videoId, env, true);
     const retryUrl = retryResolved?.stream?.dash;
-    if (retryUrl) return proxyMpd(request, env, retryUrl);
+    if (retryUrl && retryUrl !== upstreamUrl) return proxyMpd(request, env, retryUrl);
   }
   return res;
 }
@@ -168,7 +168,8 @@ async function proxyM3u8(request, env, upstreamUrl) {
 
   if (!upstream.ok) {
     const body = await upstream.text().catch(() => "");
-    return withCors(json({ ok: false, error: "Failed to fetch upstream manifest", status: upstream.status, detail: body.slice(0, 300) }, 502), request, env);
+    const proxyStatus = upstream.status === 401 || upstream.status === 403 ? upstream.status : 502;
+    return withCors(json({ ok: false, error: "Failed to fetch upstream manifest", status: upstream.status, detail: body.slice(0, 300) }, proxyStatus), request, env);
   }
 
   const original = await upstream.text();
@@ -204,7 +205,8 @@ async function proxyMpd(request, env, upstreamUrl) {
 
   if (!upstream.ok) {
     const body = await upstream.text().catch(() => "");
-    return withCors(json({ ok: false, error: "Failed to fetch upstream MPD", status: upstream.status, detail: body.slice(0, 300) }, 502), request, env);
+    const proxyStatus = upstream.status === 401 || upstream.status === 403 ? upstream.status : 502;
+    return withCors(json({ ok: false, error: "Failed to fetch upstream MPD", status: upstream.status, detail: body.slice(0, 300) }, proxyStatus), request, env);
   }
 
   const original = await upstream.text();
@@ -237,7 +239,7 @@ async function handleProxyMpd(request, env, url) {
   return proxyMpd(request, env, safeDecode(target));
 }
 
-async function handleProxySeg(request, env, url) {
+async function handleProxySeg(request, env, url, ctx) {
   const target = url.searchParams.get("url");
   if (!target) return badRequest(request, env, "Missing 'url' query parameter");
   const decoded = safeDecode(target);
@@ -293,13 +295,8 @@ async function handleProxySeg(request, env, url) {
     headers: respHeaders,
   });
 
-  // Cache successful full (200) non-range responses
-  if (canCache && upstream.status === 200) {
-    try {
-      const toCache = response.clone();
-      // Cache API needs a fixed URL key
-      await caches.default.put(cacheKey, toCache);
-    } catch { /* best effort */ }
+  if (canCache && upstream.status === 200 && ctx) {
+    ctx.waitUntil(caches.default.put(cacheKey, response.clone()).catch(() => {}));
   }
 
   return withCors(response, request, env);
@@ -348,7 +345,7 @@ export default {
 
       // Health / home
       if (pathname === "/" || pathname === "/health") {
-        return await handleHealth(request, env, url);
+        return await handleHealth(request, env);
       }
 
       // Extract metadata + resolved URLs
@@ -374,7 +371,7 @@ export default {
       if (pathname === "/proxy/mpd") return await handleProxyMpd(request, env, url);
 
       // Internal segment/key proxy
-      if (pathname === "/proxy/seg") return await handleProxySeg(request, env, url);
+      if (pathname === "/proxy/seg") return await handleProxySeg(request, env, url, ctx);
 
       // Convenience: /proxy?url=...
       if (pathname === "/proxy") {
@@ -393,7 +390,7 @@ export default {
         return withCors(json({ ok: false, error: err.message, details: err.details || null }, err.status || 502), request, env);
       }
       const message = err?.message || String(err);
-      return withCors(json({ ok: false, error: "Internal error", message }), request, env);
+      return withCors(json({ ok: false, error: "Internal error", message }, 500), request, env);
     }
   },
 };

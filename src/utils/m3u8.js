@@ -84,6 +84,14 @@ export function rewriteManifest(manifestText, sourceUrl, proxyOrigin) {
       else if (line.startsWith("#EXT-X-RENDITION-REPORT")) {
         rewritten = rewriteTagUri(line, baseUrl, proxyOrigin, "m3u8");
       }
+      // LL-HLS: EXT-X-PART (partial segments)
+      else if (line.startsWith("#EXT-X-PART:") && /URI="/.test(line)) {
+        rewritten = rewriteTagUri(line, baseUrl, proxyOrigin, "seg");
+      }
+      // LL-HLS: EXT-X-PRELOAD-HINT
+      else if (line.startsWith("#EXT-X-PRELOAD-HINT:") && /URI="/.test(line)) {
+        rewritten = rewriteTagUri(line, baseUrl, proxyOrigin, "seg");
+      }
 
       out.push(rewritten);
       continue;

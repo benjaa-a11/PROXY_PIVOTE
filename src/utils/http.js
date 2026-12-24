@@ -64,8 +64,8 @@ export function withCors(response, request, env) {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
-export async function fetchUpstream(url, options = {}, env) {
-  const timeoutMs = getEnvInt(env, "UPSTREAM_TIMEOUT_MS", 15000);
+export async function fetchUpstream(url, options = {}, env, timeoutOverride) {
+  const timeoutMs = timeoutOverride || getEnvInt(env, "UPSTREAM_TIMEOUT_MS", 15000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort("upstream timeout"), timeoutMs);
   const headers = new Headers(options.headers || {});
@@ -101,7 +101,7 @@ export function safeDecode(value) {
 
 export function base64UrlToUtf8(input) {
   const b64 = input.replace(/-/g, "+").replace(/_/g, "/");
-  const pad = b64.length % 4 === 2 ? "==" : b64.length % 4 === 3 ? "=" : b64.length % 4 === 1 ? "===" : "";
+  const pad = b64.length % 4 === 2 ? "==" : b64.length % 4 === 3 ? "=" : "";
   const bin = atob(b64 + pad);
   const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
   return new TextDecoder().decode(bytes);
