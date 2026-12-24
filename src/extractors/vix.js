@@ -127,7 +127,7 @@ async function fetchHtmlCandidate(pageUrl, env) {
   if (pageUrl.includes("r.jina.ai/")) {
     headers["x-return-format"] = "html";
   }
-  return fetchUpstream(pageUrl, { headers }, env);
+  return fetchUpstream(pageUrl, { headers }, env, 8000);
 }
 
 function htmlHasVideoPayload(html, videoId) {
@@ -162,25 +162,34 @@ export async function fetchVixPage(videoId, env) {
     }
   }
 
-  // Mirror fallbacks (for CF Workers where vix.com blocks with 530).
-  for (const pageUrl of mirrors) {
-    try {
-      const res = await fetchHtmlCandidate(pageUrl, env);
-      if (!res.ok) {
-        attempts.push({ url: pageUrl, status: res.status, source: "mirror" });
-        continue;
+  // Race all mirrors in parallel (much faster than sequential).
+  try {
+    return await Promise.any(
+      mirrors.map(async (pageUrl) => {
+        const res = await fetchHtmlCandidate(pageUrl, env);
+        if (!res.ok) {
+          const e = new Error(`HTTP ${res.status}`);
+          e.attempt = { url: pageUrl, status: res.status, source: "mirror" };
+          throw e;
+        }
+        const html = await res.text();
+        if (!htmlHasVideoPayload(html, videoId)) {
+          const e = new Error("missing-token-marker");
+          e.attempt = { url: pageUrl, reason: "missing-token-marker", source: "mirror" };
+          throw e;
+        }
+        return { html, pageUrl, attempts, source: "mirror" };
+      })
+    );
+  } catch (aggErr) {
+    if (aggErr?.errors) {
+      for (const e of aggErr.errors) {
+        attempts.push(e?.attempt || { error: e?.message, source: "mirror" });
       }
-      const html = await res.text();
-      if (htmlHasVideoPayload(html, videoId)) return { html, pageUrl, attempts, source: "mirror" };
-      attempts.push({ url: pageUrl, status: res.status, reason: "missing-token-marker", source: "mirror" });
-    } catch (err) {
-      attempts.push({ url: pageUrl, error: err?.message || String(err), source: "mirror" });
     }
   }
 
-  const last = attempts[attempts.length - 1] || {};
-  const status = last.status && last.status >= 400 ? last.status : 502;
-  throw new VixError(`Could not fetch Vix page (tried ${attempts.length} sources)`, status === 404 ? 404 : 502, {
+  throw new VixError(`Could not fetch Vix page (tried ${direct.length + mirrors.length} sources)`, 502, {
     videoId,
     attempts,
   });
